@@ -6,11 +6,14 @@
 //! Public tracks need no login. A user OAuth token (`Authorization: OAuth <token>`) is only
 //! needed for the user's likes and account name; when present it is sent with every request,
 //! like the logged-in web client does (Go+ subscribers then get full-length tracks).
+//! An expired token makes api-v2 answer 401 on *everything*, public tracks included, so once
+//! a request fails with the token and succeeds without it the token is dropped for this session.
 //!
 //! Streams: most tracks now only offer AAC in fragmented-MP4 HLS (`EXT-X-MAP` init segment +
 //! `.m4s` media segments); progressive / HLS MP3 is mostly left on legacy uploads and 30 s
 //! previews. DRM-encrypted HLS variants (`cbc-` / `ctr-encrypted-hls`) are never chosen.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
@@ -32,6 +35,8 @@ const MAX_LIKES: usize = 2000;
 
 pub struct SoundCloud {
     oauth: Option<String>,
+    /// Set once api-v2 has rejected `oauth` but served the same request anonymously.
+    oauth_rejected: AtomicBool,
     client_id: Mutex<Option<String>>,
     http: Client,
 }
@@ -49,6 +54,7 @@ impl SoundCloud {
             .expect("failed to build HTTP client");
         Self {
             oauth,
+            oauth_rejected: AtomicBool::new(false),
             client_id: Mutex::new(None),
             http,
         }
@@ -65,6 +71,9 @@ impl SoundCloud {
     fn me(&self) -> anyhow::Result<Value> {
         if self.oauth.is_none() {
             bail!("not logged in to SoundCloud (no OAuth token)");
+        }
+        if self.oauth_rejected.load(Ordering::Relaxed) {
+            bail!("the SoundCloud login has expired; reconnect SoundCloud in Settings");
         }
         self.api_get(&format!("{API}/me"), &[])
     }
@@ -143,8 +152,19 @@ impl SoundCloud {
 
     // ---- api-v2 ----------------------------------------------------------------------------
 
+    /// The OAuth token to send, unless api-v2 has already rejected it.
+    fn live_oauth(&self) -> Option<&str> {
+        if self.oauth_rejected.load(Ordering::Relaxed) {
+            None
+        } else {
+            self.oauth.as_deref()
+        }
+    }
+
     /// GET an api-v2 URL as JSON with `client_id` (and the OAuth header when we have a token).
-    /// On 401/403 the client_id is rediscovered once and the request retried.
+    /// On 401/403 the client_id is rediscovered once and the request retried; if it still
+    /// fails with the token, it is tried once more without it (an expired token breaks even
+    /// public content), and a success there retires the token for the session.
     fn api_get(&self, url: &str, query: &[(&str, &str)]) -> anyhow::Result<Value> {
         let mut url = Url::parse(url).with_context(|| format!("bad SoundCloud URL {url}"))?;
         // `next_href`s may already carry a (possibly stale) client_id; we add our own.
@@ -160,6 +180,7 @@ impl SoundCloud {
         }
 
         let mut retried = false;
+        let mut oauth = self.live_oauth();
         loop {
             let cid = self.client_id()?;
             let mut req = self
@@ -168,7 +189,7 @@ impl SoundCloud {
                 .header(ACCEPT, "application/json")
                 .query(&[("client_id", cid.as_str())])
                 .query(query);
-            if let Some(token) = &self.oauth {
+            if let Some(token) = oauth {
                 req = req.header(AUTHORIZATION, format!("OAuth {token}"));
             }
             let resp = req
@@ -181,15 +202,18 @@ impl SoundCloud {
                     self.forget_client_id(&cid);
                     continue;
                 }
+                if oauth.is_some() {
+                    oauth = None;
+                    continue;
+                }
                 bail!(
-                    "SoundCloud refused {} (HTTP {status}){}",
-                    url.path(),
-                    if self.oauth.is_some() {
-                        " — the OAuth token may have expired, or the content is region-blocked"
-                    } else {
-                        " — the content may be private or region-blocked"
-                    }
+                    "SoundCloud refused {} (HTTP {status}) — the content may be private or region-blocked",
+                    url.path()
                 );
+            }
+            if oauth.is_none() && self.live_oauth().is_some() && resp.status().is_success() {
+                // Rejected with the token, served without it: the token is dead.
+                self.oauth_rejected.store(true, Ordering::Relaxed);
             }
             return json_or_error(resp, url.path());
         }
@@ -945,6 +969,19 @@ mod tests {
         println!("client_id = {id}");
         assert_eq!(id.len(), 32);
         assert!(sc.authorized());
+    }
+
+    /// An expired token makes api-v2 reject even public tracks; we must fall back to anonymous.
+    #[test]
+    #[ignore]
+    fn net_expired_oauth_falls_back_to_anonymous() {
+        let sc = SoundCloud::new(Some("2-000000-000000000-expiredtokenxyz".into()));
+        let src = sc.stream("2424304650").unwrap();
+        assert!(matches!(src, StreamSource::Hls { .. } | StreamSource::Http { .. }));
+        assert!(sc.oauth_rejected.load(Ordering::Relaxed));
+        assert!(sc.account_name().unwrap_err().to_string().contains("expired"));
+        // Later requests skip the dead token outright.
+        assert!(!sc.search("daft punk", 5).unwrap().is_empty());
     }
 
     #[test]

@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn stream_is_a_spotify_uri() {
-        let s = Spotify::new(None);
+        let s = Spotify::new(None, None);
         assert_eq!(s.stream("abc").unwrap(), StreamSource::Spotify { uri: "spotify:track:abc".into() });
         assert!(!s.authorized());
     }
